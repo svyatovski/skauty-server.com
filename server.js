@@ -1,5 +1,5 @@
 'use strict';
-// Сервер «СКАУТЫ» v3: комнаты + аккаунты (ник/пароль, MongoDB Atlas).
+// Сервер «СКАУТЫ» v4: комнаты + общая комната на 30 (15 на 15) + аккаунты (ник/пароль, MongoDB Atlas).
 // Что делает: комнаты по коду (до 12 игроков), стабильные id игроков (pid) с переподключением,
 // защита от дублей, устаревших пакетов (seq/epoch), последнее состояние каждого игрока (снимок для новичка),
 // передача хоста, серверный учёт здоровья и смертей в боях игрок-против-игрока (с проверками), сердцебиение.
@@ -8,7 +8,12 @@ const crypto = require('crypto');
 const { Server } = require('socket.io');
 
 const PORT = process.env.PORT || 3000;
-const MAX_PLAYERS = 12;
+const MAX_PLAYERS = 12;          // частная комната (по коду)
+const PUB_MAX = 30;              // общая комната: 15 + 15
+const PUB_TEAM = 15;             // мест в одной команде общей комнаты
+const PUB_TICK_MS = 100;         // общая комната: состояния игроков рассылаются пачкой 10 раз в секунду
+// Параметры боя общей комнаты (одинаковые у всех; карта строится по seed комнаты)
+const PUB_OPTS = { map: 'gostomel', mode: 'dm', win: 100, time: 600, tod: 'day', wx: 'clear', diff: 'normal', pub: true };
 const GRACE_MS = 30000;          // сколько держим место после обрыва связи
 const MAX_PKT_PER_SEC = 45;      // защита от флуда состоянием
 const MAX_DMG_PER_CLAIM = 220;
@@ -280,7 +285,8 @@ const httpServer = http.createServer((req, res) => {
   if (req.method === 'OPTIONS') { res.writeHead(204, CORS); return res.end(); }
   if (path === '/' || path === '/health') {
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));
-    return res.end('SKAUTY server OK v3. Rooms: ' + rooms.size + '. Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
+    let pub = 0; for (const r of rooms.values()) if (r.pub) pub += r.players.size;
+    return res.end('SKAUTY server OK v4. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
   }
   if (path.startsWith('/api/')) {
     handleApi(req, res, path).catch(e => {
@@ -314,6 +320,8 @@ function newCode() {
 function rosterOf(room) {
   return {
     host: room.host,
+    max: room.max || MAX_PLAYERS,
+    pub: !!room.pub,
     players: [...room.players.values()].map(p => ({ id: p.pid, name: p.name, team: p.team, offline: !!p.offline })),
   };
 }
@@ -332,6 +340,7 @@ function removePlayer(room, pid, reason) {
   if (!p) return;
   if (p.timer) clearTimeout(p.timer);
   room.players.delete(pid);
+  if (room.dirty) room.dirty.delete(pid);
   io.to(room.code).emit('player:left', { id: pid, reason: reason || 'left' });
   if (room.players.size === 0) { rooms.delete(room.code); return; }
   if (room.host === pid) room.host = pickHost(room);
@@ -382,6 +391,19 @@ function sanitizeState(d) {
   return o;
 }
 
+const teamCount = (room, t) => { let n = 0; for (const p of room.players.values()) if ((p.team | 0) === t) n++; return n; };
+function newPublicRoom() {
+  for (let n = 1; n <= 99; n++) {
+    const code = String(n).padStart(5, '0');
+    if (rooms.has(code)) continue;
+    const room = { code, host: null, players: new Map(), pub: true, max: PUB_MAX, dirty: new Map(),
+      match: { seed: 1 + Math.floor(Math.random() * 1e9), opts: Object.assign({}, PUB_OPTS) } };
+    rooms.set(code, room);
+    return room;
+  }
+  return null;
+}
+
 function joinRoom(socket, room, pid, name, team, cb) {
   let p = room.players.get(pid);
   if (p) {
@@ -393,13 +415,19 @@ function joinRoom(socket, room, pid, name, team, cb) {
     }
     p.sid = socket.id; p.offline = false; p.name = name;
   } else {
-    if (room.players.size >= MAX_PLAYERS) return ack(cb, { ok: false, error: 'Комната заполнена (' + MAX_PLAYERS + '/' + MAX_PLAYERS + ')' });
+    const cap = room.max || MAX_PLAYERS;
+    if (room.players.size >= cap) return ack(cb, { ok: false, error: 'Комната заполнена (' + cap + '/' + cap + ')' });
+    if (room.pub) {                                   // общая комната: не больше 15 в команде, при нехватке мест — в другую команду
+      if (teamCount(room, team) >= PUB_TEAM) team = 1 - team;
+      if (teamCount(room, team) >= PUB_TEAM) return ack(cb, { ok: false, error: 'Комната заполнена (15 на 15)' });
+    }
     p = { pid, sid: socket.id, name, team, alive: true, hp: 100, last: null, seq: -1, ep: '', offline: false, timer: null, win: { t: 0, dmg: 0 }, pkt: { t: 0, n: 0 } };
     room.players.set(pid, p);
   }
+  if (!room.host) room.host = pid;
   socket.join(room.code);
   socket.data.room = room.code; socket.data.pid = pid;
-  ack(cb, Object.assign({ ok: true, code: room.code, pid, match: room.match, snapshot: snapshotOf(room, pid) }, rosterOf(room)));
+  ack(cb, Object.assign({ ok: true, code: room.code, pid, team: p.team, match: room.match, snapshot: snapshotOf(room, pid) }, rosterOf(room)));
   sendRoster(room);
   if (room.match) socket.emit('match:start', room.match); // матч уже идёт — подключаем к нему
 }
@@ -428,9 +456,33 @@ io.on('connection', socket => {
     joinRoom(socket, room, pid, cleanName(data && data.name), (data && data.team | 0) === 1 ? 1 : 0, cb);
   });
 
+  // Общая комната: один вход для всех. Сервер сам находит комнату с местом и делит игроков 15 на 15.
+  socket.on('room:public', (data, cb) => {
+    leave(socket, 'left');
+    const pid = cleanPid(data && data.pid) || socket.id;
+    const want = (data && data.team | 0) === 1 ? 1 : 0;
+    let room = null;
+    for (const r of rooms.values()) if (r.pub && r.players.has(pid)) { room = r; break; }   // возвращаем в ту же комнату
+    if (!room) for (const r of rooms.values()) if (r.pub && r.players.size < r.max && (teamCount(r, 0) < PUB_TEAM || teamCount(r, 1) < PUB_TEAM)) { room = r; break; }
+    if (!room) room = newPublicRoom();
+    if (!room) return ack(cb, { ok: false, error: 'Нет свободных общих комнат' });
+    joinRoom(socket, room, pid, cleanName(data && data.name), want, cb);
+  });
+
+  // Общая комната: бой идёт всегда; после окончания матча игрок просит вступить в него снова.
+  socket.on('match:get', (data, cb) => {
+    const room = rooms.get(socket.data.room);
+    if (!room || !room.match) return ack(cb, { ok: false, error: 'Матч не идёт' });
+    const p = room.players.get(socket.data.pid);
+    if (p) { p.alive = true; p.hp = 100; p.last = null; p.lastHit = 0; }
+    ack(cb, { ok: true });
+    socket.emit('match:start', room.match);
+  });
+
   socket.on('match:start', (data, cb) => {
     const room = rooms.get(socket.data.room);
     if (!room) return ack(cb, { ok: false, error: 'Вы не в комнате' });
+    if (room.pub) return ack(cb, { ok: false, error: 'В общей комнате бой идёт всегда' });
     if (room.host !== socket.data.pid) return ack(cb, { ok: false, error: 'Начать матч может только хост' });
     if (room.players.size < 2) return ack(cb, { ok: false, error: 'Нужно минимум 2 игрока' });
     room.match = { seed: Number(data && data.seed) || 1, opts: (data && data.opts) || {} };
@@ -441,7 +493,7 @@ io.on('connection', socket => {
 
   socket.on('match:end', () => {
     const room = rooms.get(socket.data.room);
-    if (room && room.host === socket.data.pid) room.match = null;
+    if (room && !room.pub && room.host === socket.data.pid) room.match = null;
   });
 
   // Состояние игрока -> всем остальным. Устаревшие пакеты (seq) отбрасываются, поток ограничен по частоте.
@@ -472,7 +524,8 @@ io.on('connection', socket => {
     p.team = s.team; p.name = s.name;
     p.last = s;
     s.id = p.pid;
-    socket.to(room.code).volatile.emit('player:state', s);
+    if (room.pub) room.dirty.set(p.pid, s);          // общая комната: отправим пачкой по таймеру
+    else socket.to(room.code).volatile.emit('player:state', s);
   });
 
   // Заявка на попадание: стрелок сообщает, сервер проверяет и применяет урон.
@@ -506,4 +559,12 @@ io.on('connection', socket => {
   socket.on('disconnect', () => goOffline(socket));
 });
 
-httpServer.listen(PORT, () => console.log('SKAUTY server v3 listening on :' + PORT));
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (!room.pub || !room.dirty.size) continue;
+    const arr = [...room.dirty.values()]; room.dirty.clear();
+    io.to(room.code).volatile.emit('player:states', arr);
+  }
+}, PUB_TICK_MS);
+
+httpServer.listen(PORT, () => console.log('SKAUTY server v4 listening on :' + PORT));
