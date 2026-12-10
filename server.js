@@ -286,7 +286,7 @@ const httpServer = http.createServer((req, res) => {
   if (path === '/' || path === '/health') {
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));
     let pub = 0; for (const r of rooms.values()) if (r.pub) pub += r.players.size;
-    return res.end('SKAUTY server OK v4. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
+    return res.end('SKAUTY server OK v5. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
   }
   if (path.startsWith('/api/')) {
     handleApi(req, res, path).catch(e => {
@@ -521,11 +521,27 @@ io.on('connection', socket => {
       else if (now - (p.lastHit || 0) > 2000) p.hp = Math.min(200, s.hp);
     }
     if (p.alive) s.hp = p.hp; // отдаём авторитетное значение
-    p.team = s.team; p.name = s.name;
+    if (room.pub) s.team = p.team; else p.team = s.team;   // в общей комнате сторону назначает сервер (не больше 15 в команде)
+    p.name = s.name;
     p.last = s;
     s.id = p.pid;
     if (room.pub) room.dirty.set(p.pid, s);          // общая комната: отправим пачкой по таймеру
     else socket.to(room.code).volatile.emit('player:state', s);
+  });
+
+  // Смена стороны между боями. В общей комнате — не больше 15 в команде.
+  socket.on('room:team', (data, cb) => {
+    const room = rooms.get(socket.data.room);
+    const p = room && room.players.get(socket.data.pid);
+    if (!p || p.sid !== socket.id) return ack(cb, { ok: false, error: 'Вы не в комнате' });
+    const t = (data && data.team | 0) === 1 ? 1 : 0;
+    if (t === p.team) return ack(cb, { ok: true, team: t });
+    const now = Date.now();
+    if (now - (p.teamAt || 0) < 400) return ack(cb, { ok: false, error: 'Слишком часто' });
+    if (room.pub && teamCount(room, t) >= PUB_TEAM) return ack(cb, { ok: false, error: 'Команда ' + (t ? 'ВС РФ' : 'ЗСУ') + ' заполнена (' + PUB_TEAM + '/' + PUB_TEAM + ')' });
+    p.team = t; p.teamAt = now;
+    ack(cb, { ok: true, team: t });
+    sendRoster(room);
   });
 
   // Заявка на попадание: стрелок сообщает, сервер проверяет и применяет урон.
@@ -567,4 +583,4 @@ setInterval(() => {
   }
 }, PUB_TICK_MS);
 
-httpServer.listen(PORT, () => console.log('SKAUTY server v4 listening on :' + PORT));
+httpServer.listen(PORT, () => console.log('SKAUTY server v5 listening on :' + PORT));

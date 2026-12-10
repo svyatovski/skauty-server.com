@@ -1,6 +1,6 @@
 {
   "name": "skauty-server",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "Socket.IO relay server + accounts for the SKAUTY game",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
