@@ -13,6 +13,7 @@ const PUB_MAX = 30;              // общая комната: 15 + 15
 const PUB_TEAM = 15;             // мест в одной команде общей комнаты
 const PUB_TICK_MS = 100;         // общая комната: состояния игроков рассылаются пачкой 10 раз в секунду
 // Параметры боя общей комнаты (одинаковые у всех; карта строится по seed комнаты)
+const PUB_MATCH_MS = 603000;     // общая комната: бой идёт 600 с (+3 с); следующему вошедшему начинается новый раунд
 const PUB_OPTS = { map: 'gostomel', mode: 'dm', win: 100, time: 600, tod: 'day', wx: 'clear', diff: 'normal', pub: true };
 const GRACE_MS = 30000;          // сколько держим место после обрыва связи
 const MAX_PKT_PER_SEC = 45;      // защита от флуда состоянием
@@ -286,7 +287,7 @@ const httpServer = http.createServer((req, res) => {
   if (path === '/' || path === '/health') {
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));
     let pub = 0; for (const r of rooms.values()) if (r.pub) pub += r.players.size;
-    return res.end('SKAUTY server OK v6. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
+    return res.end('SKAUTY server OK v7. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
   }
   if (path.startsWith('/api/')) {
     handleApi(req, res, path).catch(e => {
@@ -378,6 +379,7 @@ function goOffline(socket) {
 // Разрешены только известные поля; числа ограничены, чтобы мусор не ломал клиентов.
 const fnum = (v, lim) => { v = Number(v); return Number.isFinite(v) ? Math.max(-lim, Math.min(lim, v)) : 0; };
 const cleanBid = s => { s = String(s == null ? '' : s); return /^b\d{1,6}$/.test(s) ? s : ''; };
+const cleanVid = s => { s = String(s == null ? '' : s); return /^v\d{1,7}$/.test(s) ? s : ''; };
 const cleanBy = s => { s = String(s == null ? '' : s); return /^[bp][a-zA-Z0-9_-]{1,24}$/.test(s) ? s : ''; };
 const BH_STALE_MS = 2500;        // столько без пакетов ботов — ведущего можно сменить
 const NUM = ['x', 'y', 'z', 'yaw', 'pitch', 'vx', 'vy', 'vz', 'hp', 'lean'];
@@ -393,6 +395,7 @@ function sanitizeState(d) {
   o.alive = d.alive !== false;
   o.aim = !!d.aim; o.fire = !!d.fire; o.run = !!d.run; o.rl = !!d.rl;
   o.name = cleanName(d.name);
+  if (d.sk === 'classic' || d.sk === 'glb1' || d.sk === 'glb2') o.sk = d.sk;
   if (Array.isArray(d.dr) && d.dr.length === 5) o.dr = d.dr.map(v => fnum(v, 1e5));
   if (typeof d.w === 'string') o.w = d.w.slice(0, 24);
   const seq = Number(d.seq); if (Number.isFinite(seq)) o.seq = seq | 0;
@@ -407,14 +410,20 @@ function newPublicRoom() {
     const code = String(n).padStart(5, '0');
     if (rooms.has(code)) continue;
     const room = { code, host: null, players: new Map(), pub: true, max: PUB_MAX, dirty: new Map(),
-      match: { seed: 1 + Math.floor(Math.random() * 1e9), opts: Object.assign({}, PUB_OPTS) } };
+      match: { seed: 1 + Math.floor(Math.random() * 1e9), opts: Object.assign({}, PUB_OPTS), t0: Date.now() } };
     rooms.set(code, room);
     return room;
   }
   return null;
 }
 
+/** Общая комната: бой кончился (время вышло) — следующий вошедший начинает новый раунд с новым стартовым временем. */
+function freshRound(room) {
+  if (room.pub && room.match && Date.now() - (room.match.t0 || 0) > PUB_MATCH_MS)
+    room.match = { seed: 1 + Math.floor(Math.random() * 1e9), opts: Object.assign({}, PUB_OPTS), t0: Date.now() };
+}
 function joinRoom(socket, room, pid, name, team, cb) {
+  freshRound(room);
   let p = room.players.get(pid);
   if (p) {
     // тот же игрок заходит снова (переподключение или второй клиент): старое соединение вытесняем
@@ -484,6 +493,7 @@ io.on('connection', socket => {
   socket.on('match:get', (data, cb) => {
     const room = rooms.get(socket.data.room);
     if (!room || !room.match) return ack(cb, { ok: false, error: 'Матч не идёт' });
+    freshRound(room);
     const p = room.players.get(socket.data.pid);
     if (p) { p.alive = true; p.hp = 100; p.last = null; p.lastHit = 0; }
     ack(cb, { ok: true });
@@ -496,7 +506,7 @@ io.on('connection', socket => {
     if (room.pub) return ack(cb, { ok: false, error: 'В общей комнате бой идёт всегда' });
     if (room.host !== socket.data.pid) return ack(cb, { ok: false, error: 'Начать матч может только хост' });
     if (room.players.size < 2) return ack(cb, { ok: false, error: 'Нужно минимум 2 игрока' });
-    room.match = { seed: Number(data && data.seed) || 1, opts: (data && data.opts) || {} };
+    room.match = { seed: Number(data && data.seed) || 1, opts: (data && data.opts) || {}, t0: Date.now() };
     for (const p of room.players.values()) { p.alive = true; p.hp = 100; p.last = null; }
     ack(cb, { ok: true });
     io.to(room.code).emit('match:start', room.match);
@@ -611,8 +621,14 @@ io.on('connection', socket => {
       const id = cleanBid(e[0]); if (!id) continue;
       d.push([id, (e[1] | 0) === 1 ? 1 : 0, fnum(e[2], 1e5), fnum(e[3], 1e5), fnum(e[4], 1e5), fnum(e[5], 20), fnum(e[6], 20)]);
     }
+    const v = [];
+    if (Array.isArray(data.v)) for (const e of data.v.slice(0, 8)) {
+      if (!Array.isArray(e)) continue;
+      const id = cleanVid(e[0]); if (!id) continue;
+      v.push([id, (e[1] | 0) === 1 ? 1 : 0, fnum(e[2], 1e5), fnum(e[3], 1e5), fnum(e[4], 1e5), fnum(e[5], 20), fnum(e[6], 20), fnum(e[7], 20), fnum(e[8], 20), fnum(e[9], 20), fnum(e[10], 2000), fnum(e[11], 255) | 0, fnum(e[12], 100)]);
+    }
     room.botTs = now;
-    const out = { ep: typeof data.ep === 'string' ? data.ep.slice(0, 12) : '', seq: Number(data.seq) | 0, ts: Number(data.ts) || 0, bg: room.bg | 0, b, d };
+    const out = { ep: typeof data.ep === 'string' ? data.ep.slice(0, 12) : '', seq: Number(data.seq) | 0, ts: Number(data.ts) || 0, bg: room.bg | 0, b, d, v };
     socket.to(room.code).volatile.emit('bots:state', out);
   });
 
@@ -694,6 +710,38 @@ io.on('connection', socket => {
     socket.to(room.code).emit('d:boom', { by, x: fnum(data.x, 1e5), y: fnum(data.y, 1e5), z: fnum(data.z, 1e5), small: !!data.small });
   });
 
+
+  // Попадание игрока по технике ведущего: заявку получает только ведущий.
+  socket.on('veh:hit', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p: a } = c; if (!a.alive || !room.bh || room.bh === a.pid) return;
+    const key = cleanVid(data.key); if (!key) return;
+    let dmg = Number(data.dmg); if (!Number.isFinite(dmg) || dmg <= 0) return;
+    dmg = Math.min(600, dmg);
+    const now = Date.now(); a.vwin = a.vwin || { t: 0, dmg: 0 };
+    if (now - a.vwin.t > 1000) { a.vwin.t = now; a.vwin.dmg = 0; }
+    a.vwin.dmg += dmg; if (a.vwin.dmg > 2500) return;
+    const hs = toPlayer(room, room.bh); if (!hs) return;
+    hs.emit('veh:hit', { from: a.pid, key, dmg, type: String(data.type || 'bullet').slice(0, 10), kind: String(data.kind || '').slice(0, 12), part: String(data.part || 'hull').slice(0, 10), x: fnum(data.x, 1e5), y: fnum(data.y, 1e5), z: fnum(data.z, 1e5) });
+  });
+  // Техника ведущего уничтожена: остальные показывают взрыв и остов.
+  socket.on('veh:died', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p } = c; if (room.bh !== p.pid) return;
+    const key = cleanVid(data.key); if (!key) return;
+    socket.to(room.code).emit('veh:died', { key, by: cleanBy(data.by) });
+  });
+  // Разрушения мира (реквизит и стены): видят все. Повторное применение на клиентах безвредно.
+  socket.on('w:evt', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p } = c;
+    const now = Date.now(); p.wpk = p.wpk || { t: 0, n: 0 };
+    if (now - p.wpk.t > 1000) { p.wpk.t = now; p.wpk.n = 0; }
+    if (++p.wpk.n > 20) return;
+    if (data.k === 'p') socket.to(room.code).emit('w:evt', { k: 'p', n: String(data.n || '').slice(0, 32), x: fnum(data.x, 1e5), z: fnum(data.z, 1e5) });
+    else if (data.k === 'b') socket.to(room.code).emit('w:evt', { k: 'b', x: fnum(data.x, 1e5), y: fnum(data.y, 1e5), z: fnum(data.z, 1e5), r: fnum(data.r, 30), dx: fnum(data.dx, 2), dz: fnum(data.dz, 2), t: String(data.t || '').slice(0, 12) });
+  });
+
   socket.on('room:leave', () => leave(socket, 'left'));
   socket.on('disconnect', () => goOffline(socket));
 });
@@ -706,4 +754,4 @@ setInterval(() => {
   }
 }, PUB_TICK_MS);
 
-httpServer.listen(PORT, () => console.log('SKAUTY server v6 listening on :' + PORT));
+httpServer.listen(PORT, () => console.log('SKAUTY server v7 listening on :' + PORT));
