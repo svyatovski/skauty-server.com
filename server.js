@@ -286,7 +286,7 @@ const httpServer = http.createServer((req, res) => {
   if (path === '/' || path === '/health') {
     res.writeHead(200, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));
     let pub = 0; for (const r of rooms.values()) if (r.pub) pub += r.players.size;
-    return res.end('SKAUTY server OK v5. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
+    return res.end('SKAUTY server OK v6. Rooms: ' + rooms.size + ' (в общих: ' + pub + ' игроков). Accounts: ' + (accounts ? accounts.status() : 'выключены (нет MONGODB_URI)'));
   }
   if (path.startsWith('/api/')) {
     handleApi(req, res, path).catch(e => {
@@ -320,6 +320,7 @@ function newCode() {
 function rosterOf(room) {
   return {
     host: room.host,
+    bh: room.bh || null, bg: room.bg | 0,
     max: room.max || MAX_PLAYERS,
     pub: !!room.pub,
     players: [...room.players.values()].map(p => ({ id: p.pid, name: p.name, team: p.team, offline: !!p.offline })),
@@ -331,6 +332,8 @@ function snapshotOf(room, exceptPid) {
   for (const p of room.players.values()) if (p.pid !== exceptPid && p.last) out.push(Object.assign({ id: p.pid, hp: p.hp, alive: p.alive }, p.last));
   return out;
 }
+/** Ведущий ботов: клиент, который считает ИИ общих ботов. bg — «поколение»: при смене ведущего id ботов меняются. */
+function setBh(room, pid) { room.bh = pid || null; room.bg = ((room.bg | 0) % 90) + 1; room.botTs = Date.now(); }
 function pickHost(room) {
   for (const p of room.players.values()) if (!p.offline) return p.pid;
   return room.players.size ? room.players.keys().next().value : null;
@@ -344,6 +347,7 @@ function removePlayer(room, pid, reason) {
   io.to(room.code).emit('player:left', { id: pid, reason: reason || 'left' });
   if (room.players.size === 0) { rooms.delete(room.code); return; }
   if (room.host === pid) room.host = pickHost(room);
+  if (room.bh === pid) setBh(room, pickHost(room));
   sendRoster(room);
 }
 function leave(socket, reason) {
@@ -366,11 +370,16 @@ function goOffline(socket) {
   p.offline = true;
   io.to(code).emit('player:offline', { id: pid });
   if (room.host === pid) { const h = pickHost(room); if (h && h !== pid) room.host = h; }
+  if (room.bh === pid) { const h = pickHost(room); if (h && h !== pid) setBh(room, h); }
   sendRoster(room);
   p.timer = setTimeout(() => removePlayer(room, pid, 'timeout'), GRACE_MS);
 }
 
 // Разрешены только известные поля; числа ограничены, чтобы мусор не ломал клиентов.
+const fnum = (v, lim) => { v = Number(v); return Number.isFinite(v) ? Math.max(-lim, Math.min(lim, v)) : 0; };
+const cleanBid = s => { s = String(s == null ? '' : s); return /^b\d{1,6}$/.test(s) ? s : ''; };
+const cleanBy = s => { s = String(s == null ? '' : s); return /^[bp][a-zA-Z0-9_-]{1,24}$/.test(s) ? s : ''; };
+const BH_STALE_MS = 2500;        // столько без пакетов ботов — ведущего можно сменить
 const NUM = ['x', 'y', 'z', 'yaw', 'pitch', 'vx', 'vy', 'vz', 'hp', 'lean'];
 function sanitizeState(d) {
   if (!d || typeof d !== 'object') return null;
@@ -384,6 +393,7 @@ function sanitizeState(d) {
   o.alive = d.alive !== false;
   o.aim = !!d.aim; o.fire = !!d.fire; o.run = !!d.run; o.rl = !!d.rl;
   o.name = cleanName(d.name);
+  if (Array.isArray(d.dr) && d.dr.length === 5) o.dr = d.dr.map(v => fnum(v, 1e5));
   if (typeof d.w === 'string') o.w = d.w.slice(0, 24);
   const seq = Number(d.seq); if (Number.isFinite(seq)) o.seq = seq | 0;
   const ts = Number(d.ts); if (Number.isFinite(ts)) o.ts = ts;
@@ -421,10 +431,11 @@ function joinRoom(socket, room, pid, name, team, cb) {
       if (teamCount(room, team) >= PUB_TEAM) team = 1 - team;
       if (teamCount(room, team) >= PUB_TEAM) return ack(cb, { ok: false, error: 'Комната заполнена (15 на 15)' });
     }
-    p = { pid, sid: socket.id, name, team, alive: true, hp: 100, last: null, seq: -1, ep: '', offline: false, timer: null, win: { t: 0, dmg: 0 }, pkt: { t: 0, n: 0 } };
+    p = { pid, sid: socket.id, name, team, alive: true, hp: 100, last: null, seq: -1, ep: '', offline: false, timer: null, win: { t: 0, dmg: 0 }, pkt: { t: 0, n: 0 }, bpk: { t: 0, n: 0 }, gpk: { t: 0, n: 0 }, bwin: { t: 0, dmg: 0 } };
     room.players.set(pid, p);
   }
   if (!room.host) room.host = pid;
+  if (!room.bh || !room.players.has(room.bh)) setBh(room, pid);
   socket.join(room.code);
   socket.data.room = room.code; socket.data.pid = pid;
   ack(cb, Object.assign({ ok: true, code: room.code, pid, team: p.team, match: room.match, snapshot: snapshotOf(room, pid) }, rosterOf(room)));
@@ -571,6 +582,118 @@ io.on('connection', socket => {
     }
   });
 
+
+  /* ---------- общие боты: их считает один клиент (ведущий), остальные получают состояния ---------- */
+  const ctxOf = () => {
+    const room = rooms.get(socket.data.room);
+    const p = room && room.players.get(socket.data.pid);
+    return (room && p && p.sid === socket.id) ? { room, p } : null;
+  };
+  const toPlayer = (room, pid) => { const q = room.players.get(pid); return q && !q.offline ? io.sockets.sockets.get(q.sid) : null; };
+
+  // Состояние всех ботов: только от ведущего, остальным — без изменений (поля очищены).
+  socket.on('bots:state', data => {
+    const c = ctxOf(); if (!c || !data || !Array.isArray(data.b)) return;
+    const { room, p } = c; if (room.bh !== p.pid) return;
+    const now = Date.now();
+    if (now - p.bpk.t > 1000) { p.bpk.t = now; p.bpk.n = 0; }
+    if (++p.bpk.n > 30) return;
+    const b = [];
+    for (const e of data.b.slice(0, 40)) {
+      if (!Array.isArray(e)) continue;
+      const id = cleanBid(e[0]); if (!id) continue;
+      b.push([id, (e[1] | 0) === 1 ? 1 : 0, fnum(e[2], 1e5), fnum(e[3], 1e5), fnum(e[4], 1e5), fnum(e[5], 20), fnum(e[6], 20), fnum(e[7], 100), fnum(e[8], 100),
+        fnum(e[9], 500), fnum(e[10], 255) | 0, typeof e[11] === 'string' ? e[11].slice(0, 24) : '', cleanName(e[12]), fnum(e[13], 9) | 0, fnum(e[14], 9) | 0]);
+    }
+    const d = [];
+    if (Array.isArray(data.d)) for (const e of data.d.slice(0, 8)) {
+      if (!Array.isArray(e)) continue;
+      const id = cleanBid(e[0]); if (!id) continue;
+      d.push([id, (e[1] | 0) === 1 ? 1 : 0, fnum(e[2], 1e5), fnum(e[3], 1e5), fnum(e[4], 1e5), fnum(e[5], 20), fnum(e[6], 20)]);
+    }
+    room.botTs = now;
+    const out = { ep: typeof data.ep === 'string' ? data.ep.slice(0, 12) : '', seq: Number(data.seq) | 0, ts: Number(data.ts) || 0, bg: room.bg | 0, b, d };
+    socket.to(room.code).volatile.emit('bots:state', out);
+  });
+
+  // Ведущий пропал (вышел в меню, свернул игру): первый, кто заметил, забирает управление ботами.
+  socket.on('bh:claim', (data, cb) => {
+    const c = ctxOf(); if (!c) return ack(cb, { ok: false, error: 'Вы не в комнате' });
+    const { room, p } = c;
+    if (room.bh === p.pid) return ack(cb, { ok: true, bh: p.pid, bg: room.bg | 0 });
+    const cur = room.players.get(room.bh), now = Date.now();
+    if (cur && !cur.offline && now - (room.botTs || 0) < BH_STALE_MS) return ack(cb, { ok: false, error: 'Боты уже ведёт другой игрок' });
+    setBh(room, p.pid); sendRoster(room);
+    ack(cb, { ok: true, bh: p.pid, bg: room.bg | 0 });
+  });
+
+  // Игрок попал по боту: заявку получает только ведущий (у него настоящие боты).
+  socket.on('bot:hit', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p: a } = c; if (!a.alive || !room.bh || room.bh === a.pid) return;
+    const id = cleanBid(data.target); if (!id) return;
+    let dmg = Number(data.dmg); if (!Number.isFinite(dmg) || dmg <= 0) return;
+    dmg = Math.min(MAX_DMG_PER_CLAIM, dmg);
+    const now = Date.now();
+    if (now - a.win.t > 1000) { a.win.t = now; a.win.dmg = 0; }
+    a.win.dmg += dmg; if (a.win.dmg > MAX_DMG_PER_SEC) return;
+    const hs = toPlayer(room, room.bh); if (!hs) return;
+    hs.emit('bot:hit', { from: a.pid, target: id, dmg, w: String(data.w || '').slice(0, 24), hs: !!data.hs, type: String(data.type || 'bullet').slice(0, 10) });
+  });
+
+  // Бот (ведущего) попал по игроку: сервер применяет урон так же, как при попадании игрока.
+  socket.on('bot:pl', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p: h } = c; if (room.bh !== h.pid) return;
+    const v = room.players.get(cleanPid(data.target)); const from = cleanBid(data.from);
+    if (!v || v === h || !v.alive || v.offline || !from) return;
+    if (v.team === ((data.bt | 0) === 1 ? 1 : 0)) return;
+    let dmg = Number(data.dmg); if (!Number.isFinite(dmg) || dmg <= 0) return;
+    dmg = Math.min(MAX_DMG_PER_CLAIM, dmg);
+    const now = Date.now();
+    if (now - h.bwin.t > 1000) { h.bwin.t = now; h.bwin.dmg = 0; }
+    h.bwin.dmg += dmg; if (h.bwin.dmg > MAX_DMG_PER_SEC * 3) return;
+    v.hp = Math.max(0, v.hp - dmg); v.lastHit = now;
+    const w = String(data.w || '').slice(0, 24), hsh = !!data.hs;
+    const vs = io.sockets.sockets.get(v.sid);
+    if (vs) vs.emit('hit:take', { from, dmg, hp: v.hp, w, hs: hsh });
+    io.to(room.code).emit('player:hp', { id: v.pid, hp: v.hp });
+    if (v.hp <= 0) { v.alive = false; io.to(room.code).emit('player:died', { id: v.pid, by: from, w, hs: hsh }); }
+  });
+
+  // Бот убит (сообщает ведущий): остальные показывают смерть и засчитывают убийство.
+  socket.on('bot:died', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p } = c; if (room.bh !== p.pid) return;
+    const id = cleanBid(data.id); if (!id) return;
+    socket.to(room.code).emit('bot:died', { id, by: cleanBy(data.by), w: String(data.w || '').slice(0, 24), hs: !!data.hs });
+  });
+
+  // Бросок гранаты/дыма/мины/ракеты-сигнальной: видят все. Боты бросают через ведущего.
+  socket.on('g:throw', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p } = c;
+    const by = cleanBy(data.by); if (!by) return;
+    if (by !== p.pid && !(room.bh === p.pid && by[0] === 'b')) return;
+    const now = Date.now();
+    if (now - p.gpk.t > 1000) { p.gpk.t = now; p.gpk.n = 0; }
+    if (++p.gpk.n > (room.bh === p.pid ? 30 : 8)) return;
+    const k = String(data.k || ''); if (!['g', 'sm', 'm', 'f'].includes(k)) return;
+    socket.to(room.code).emit('g:throw', { by, k, x: fnum(data.x, 1e5), y: fnum(data.y, 1e5), z: fnum(data.z, 1e5), vx: fnum(data.vx, 200), vy: fnum(data.vy, 200), vz: fnum(data.vz, 200) });
+  });
+
+  // Взрыв дрона (свой дрон игрока или дрон бота у ведущего): остальные показывают взрыв.
+  socket.on('d:boom', data => {
+    const c = ctxOf(); if (!c || !data) return;
+    const { room, p } = c;
+    const by = cleanBy(data.by); if (!by) return;
+    if (by !== p.pid && !(room.bh === p.pid && by[0] === 'b')) return;
+    const now = Date.now();
+    if (now - p.gpk.t > 1000) { p.gpk.t = now; p.gpk.n = 0; }
+    if (++p.gpk.n > (room.bh === p.pid ? 30 : 8)) return;
+    socket.to(room.code).emit('d:boom', { by, x: fnum(data.x, 1e5), y: fnum(data.y, 1e5), z: fnum(data.z, 1e5), small: !!data.small });
+  });
+
   socket.on('room:leave', () => leave(socket, 'left'));
   socket.on('disconnect', () => goOffline(socket));
 });
@@ -583,4 +706,4 @@ setInterval(() => {
   }
 }, PUB_TICK_MS);
 
-httpServer.listen(PORT, () => console.log('SKAUTY server v5 listening on :' + PORT));
+httpServer.listen(PORT, () => console.log('SKAUTY server v6 listening on :' + PORT));
